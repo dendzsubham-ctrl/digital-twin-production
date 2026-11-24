@@ -1,0 +1,218 @@
+
+name: Deploy Digital Twin
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment || 'dev' }}
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment || 'dev' }}
+
+    env:
+      DEPLOY_ENV: ${{ inputs.environment || 'dev' }}
+      DEFAULT_AWS_REGION: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
+      PROJECT_NAME: digital-twin
+
+    steps:
+      # --------------------------------------------------
+      # 1. Checkout repository
+      # --------------------------------------------------
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # 2. Configure AWS credentials using GitHub OIDC
+      # --------------------------------------------------
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: github-actions-deploy
+          aws-region: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
+
+      # --------------------------------------------------
+      # 3. Set up Python
+      # --------------------------------------------------
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # --------------------------------------------------
+      # 4. Install uv
+      # --------------------------------------------------
+
+      - name: Install uv
+        shell: bash
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # --------------------------------------------------
+      # 5. Set up Terraform
+      # --------------------------------------------------
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      # --------------------------------------------------
+      # 6. Set up Node.js
+      # --------------------------------------------------
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      # --------------------------------------------------
+      # 7. Run PowerShell deployment script
+      # --------------------------------------------------
+
+      - name: Deploy infrastructure and frontend
+        shell: pwsh
+        run: |
+          Write-Host "Deploying Digital Twin"
+          Write-Host "Environment: $env:DEPLOY_ENV"
+          Write-Host "AWS Region: $env:DEFAULT_AWS_REGION"
+
+          ./scripts/deploy.ps1 `
+            -Environment $env:DEPLOY_ENV `
+            -ProjectName $env:PROJECT_NAME
+
+      # --------------------------------------------------
+      # 8. Retrieve Terraform outputs
+      # --------------------------------------------------
+
+      - name: Get deployment outputs
+        id: deploy_outputs
+        working-directory: ./terraform
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          terraform workspace select $env:DEPLOY_ENV
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not select Terraform workspace."
+          }
+
+          $CloudFrontUrl = terraform output -raw cloudfront_url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not retrieve CloudFront URL."
+          }
+
+          $ApiUrl = terraform output -raw api_gateway_url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not retrieve API Gateway URL."
+          }
+
+          $FrontendBucket = terraform output -raw s3_frontend_bucket
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not retrieve frontend bucket."
+          }
+
+          "cloudfront_url=$CloudFrontUrl" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          "api_url=$ApiUrl" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          "frontend_bucket=$FrontendBucket" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # --------------------------------------------------
+      # 9. Invalidate CloudFront cache
+      # --------------------------------------------------
+
+      - name: Invalidate CloudFront
+        shell: pwsh
+        env:
+          FRONTEND_BUCKET: ${{ steps.deploy_outputs.outputs.frontend_bucket }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "Finding CloudFront distribution..."
+
+          $DistributionResponse = aws cloudfront list-distributions --output json |
+            ConvertFrom-Json
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not list CloudFront distributions."
+          }
+
+          $Distribution = $DistributionResponse.DistributionList.Items |
+            Where-Object {
+              $originDomains = $_.Origins.Items |
+                ForEach-Object { $_.DomainName }
+
+              ($originDomains -join ',') -like "*$env:FRONTEND_BUCKET*"
+            } |
+            Select-Object -First 1
+
+          if ($Distribution) {
+            Write-Host "Distribution ID: $($Distribution.Id)"
+
+            aws cloudfront create-invalidation `
+              --distribution-id $Distribution.Id `
+              --paths "/*"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "CloudFront invalidation failed."
+            }
+
+            Write-Host "CloudFront invalidation submitted."
+          }
+          else {
+            Write-Host "No matching CloudFront distribution found."
+          }
+
+      # --------------------------------------------------
+      # 10. Deployment summary
+      # --------------------------------------------------
+
+      - name: Deployment Summary
+        shell: pwsh
+        env:
+          CLOUDFRONT_URL: ${{ steps.deploy_outputs.outputs.cloudfront_url }}
+          API_URL: ${{ steps.deploy_outputs.outputs.api_url }}
+          FRONTEND_BUCKET: ${{ steps.deploy_outputs.outputs.frontend_bucket }}
+        run: |
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host "       DEPLOYMENT COMPLETE!"
+          Write-Host "========================================"
+
+          Write-Host "Environment     : $env:DEPLOY_ENV"
+          Write-Host "AWS Region      : $env:DEFAULT_AWS_REGION"
+          Write-Host "CloudFront URL  : $env:CLOUDFRONT_URL"
+          Write-Host "API Gateway     : $env:API_URL"
+          Write-Host "Frontend Bucket : $env:FRONTEND_BUCKET"

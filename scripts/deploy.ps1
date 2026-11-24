@@ -2,11 +2,16 @@
 param(
     [ValidateSet('dev', 'test', 'prod')]
     [string]$Environment = 'dev',
+
     [string]$ProjectName = 'digital-twin'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# --------------------------------------------------
+# Helper: Execute command and check exit code
+# --------------------------------------------------
 
 function Invoke-Checked {
     param(
@@ -15,12 +20,17 @@ function Invoke-Checked {
     )
 
     Write-Host "`n$Label" -ForegroundColor Yellow
+
     & $Command
 
     if ($LASTEXITCODE -ne 0) {
         throw "$Label failed (exit code $LASTEXITCODE)."
     }
 }
+
+# --------------------------------------------------
+# 1. Define project directories
+# --------------------------------------------------
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BackendDir = Join-Path $ProjectRoot 'backend'
@@ -33,16 +43,47 @@ foreach ($dir in @($BackendDir, $TerraformDir, $FrontendDir)) {
     }
 }
 
+# --------------------------------------------------
+# 2. Check required commands
+# --------------------------------------------------
+
 foreach ($command in @('uv', 'terraform', 'npm', 'aws')) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
         throw "Required command '$command' was not found in PATH."
     }
 }
 
-Write-Host "Deploying $ProjectName to $Environment" -ForegroundColor Green
+Write-Host "`nDeploying $ProjectName to $Environment" -ForegroundColor Green
 
 try {
-    # 1. Build Lambda deployment package
+
+    # --------------------------------------------------
+    # 3. Retrieve AWS account and region
+    # --------------------------------------------------
+
+    Write-Host "`nRetrieving AWS account information..." -ForegroundColor Yellow
+
+    $awsAccountId = aws sts get-caller-identity `
+        --query Account `
+        --output text
+
+    if ($LASTEXITCODE -ne 0 -or -not $awsAccountId) {
+        throw 'Could not retrieve AWS account ID. Check AWS credentials.'
+    }
+
+    $awsRegion = if ($env:DEFAULT_AWS_REGION) {
+        $env:DEFAULT_AWS_REGION
+    } else {
+        'ap-southeast-2'
+    }
+
+    Write-Host "AWS Account : $awsAccountId" -ForegroundColor Cyan
+    Write-Host "AWS Region  : $awsRegion" -ForegroundColor Cyan
+
+    # --------------------------------------------------
+    # 4. Build Lambda deployment package
+    # --------------------------------------------------
+
     Set-Location $BackendDir
 
     if (-not (Test-Path './deploy.py')) {
@@ -57,14 +98,51 @@ try {
         throw 'Expected backend/lambda-deployment.zip was not created.'
     }
 
-    # 2. Initialize Terraform
+    # --------------------------------------------------
+    # 5. Initialize Terraform with S3 remote backend
+    # --------------------------------------------------
+
     Set-Location $TerraformDir
 
-    Invoke-Checked 'Initializing Terraform' {
-        terraform init -input=false
+    $StateBucket = "twin-terraform-state-$awsAccountId"
+    $LockTable = 'twin-terraform-locks'
+
+    Write-Host "`nTerraform remote backend configuration:" -ForegroundColor Cyan
+    Write-Host "State bucket : $StateBucket"
+    Write-Host "State key    : $Environment/terraform.tfstate"
+    Write-Host "Lock table   : $LockTable"
+    Write-Host "AWS region   : $awsRegion"
+
+    # Check whether this workspace already has a local state file.
+    $LocalStateExists = Test-Path './terraform.tfstate'
+
+    if ($LocalStateExists) {
+        Write-Host "`nExisting local Terraform state detected." -ForegroundColor Yellow
+
+        Invoke-Checked 'Migrating Terraform state to S3' {
+            terraform init -input=false -migrate-state `
+                -backend-config="bucket=$StateBucket" `
+                -backend-config="key=$Environment/terraform.tfstate" `
+                -backend-config="region=$awsRegion" `
+                -backend-config="dynamodb_table=$LockTable" `
+                -backend-config="encrypt=true"
+        }
+    }
+    else {
+        Invoke-Checked 'Initializing Terraform with S3 backend' {
+            terraform init -input=false `
+                -backend-config="bucket=$StateBucket" `
+                -backend-config="key=$Environment/terraform.tfstate" `
+                -backend-config="region=$awsRegion" `
+                -backend-config="dynamodb_table=$LockTable" `
+                -backend-config="encrypt=true"
+        }
     }
 
-    # 3. Select or create workspace
+    # --------------------------------------------------
+    # 6. Select or create Terraform workspace
+    # --------------------------------------------------
+
     $workspaceNames = @(
         terraform workspace list -no-color |
         ForEach-Object {
@@ -81,19 +159,24 @@ try {
         Invoke-Checked "Selecting workspace $Environment" {
             terraform workspace select $Environment
         }
-    } else {
+    }
+    else {
         Invoke-Checked "Creating workspace $Environment" {
             terraform workspace new $Environment
         }
     }
 
-    # 4. Set Terraform variables
+    # --------------------------------------------------
+    # 7. Set Terraform variables
+    # --------------------------------------------------
+
     $tfArgs = @(
         '-var', "project_name=$ProjectName",
         '-var', "environment=$Environment"
     )
 
     if ($Environment -eq 'prod') {
+
         if (-not (Test-Path './prod.tfvars')) {
             throw 'Production requires terraform/prod.tfvars.'
         }
@@ -101,46 +184,64 @@ try {
         $tfArgs += '-var-file=prod.tfvars'
     }
 
-    # 5. Validate and plan
+    # --------------------------------------------------
+    # 8. Validate Terraform
+    # --------------------------------------------------
+
     Invoke-Checked 'Validating Terraform' {
         terraform validate
     }
+
+    # --------------------------------------------------
+    # 9. Generate Terraform plan
+    # --------------------------------------------------
 
     Invoke-Checked 'Planning infrastructure changes' {
         terraform plan @tfArgs -out=tfplan
     }
 
-    Write-Host 'Review the plan before approving.' -ForegroundColor Cyan
+    Write-Host "`nReview the Terraform plan before approving." -ForegroundColor Cyan
 
-    # 6. Apply reviewed plan
+    # --------------------------------------------------
+    # 10. Apply Terraform plan
+    # --------------------------------------------------
+
     Invoke-Checked 'Applying reviewed Terraform plan' {
-        terraform apply tfplan
+        terraform apply -input=false tfplan
     }
 
-    # 7. Retrieve Terraform outputs
-    $ApiUrl = (terraform output -raw api_gateway_url).Trim()
+    # --------------------------------------------------
+    # 11. Retrieve Terraform outputs
+    # --------------------------------------------------
+
+    $ApiUrl = terraform output -raw api_gateway_url
 
     if ($LASTEXITCODE -ne 0 -or -not $ApiUrl) {
         throw 'Could not read API Gateway URL.'
     }
 
-    $FrontendBucket = (
-        terraform output -raw s3_frontend_bucket
-    ).Trim()
+    $ApiUrl = $ApiUrl.Trim()
+
+    $FrontendBucket = terraform output -raw s3_frontend_bucket
 
     if ($LASTEXITCODE -ne 0 -or -not $FrontendBucket) {
         throw 'Could not read frontend S3 bucket.'
     }
 
-    $CfUrl = (
-        terraform output -raw cloudfront_url
-    ).Trim()
+    $FrontendBucket = $FrontendBucket.Trim()
+
+    $CfUrl = terraform output -raw cloudfront_url
 
     if ($LASTEXITCODE -ne 0 -or -not $CfUrl) {
         throw 'Could not read CloudFront URL.'
     }
 
-    # 8. Build frontend
+    $CfUrl = $CfUrl.Trim()
+
+    # --------------------------------------------------
+    # 12. Build frontend
+    # --------------------------------------------------
+
     Set-Location $FrontendDir
 
     "NEXT_PUBLIC_API_URL=$ApiUrl" |
@@ -158,16 +259,36 @@ try {
         throw 'Frontend build did not create frontend/out.'
     }
 
-    # 9. Upload frontend to S3
+    # --------------------------------------------------
+    # 13. Upload frontend to S3
+    # --------------------------------------------------
+
     Invoke-Checked 'Uploading frontend to S3' {
         aws s3 sync './out' "s3://$FrontendBucket/" --delete
     }
 
-    # 10. Deployment summary
-    Write-Host "`nDeployment complete!" -ForegroundColor Green
-    Write-Host "CloudFront URL : $CfUrl" -ForegroundColor Cyan
-    Write-Host "API Gateway    : $ApiUrl" -ForegroundColor Cyan
-    Write-Host "Frontend bucket: $FrontendBucket" -ForegroundColor Cyan
+    # --------------------------------------------------
+    # 14. Deployment summary
+    # --------------------------------------------------
+
+    Write-Host "`n========================================" -ForegroundColor Green
+    Write-Host "       DEPLOYMENT COMPLETE!" -ForegroundColor Green
+    Write-Host "========================================" -ForegroundColor Green
+
+    Write-Host "`nEnvironment     : $Environment" -ForegroundColor Cyan
+    Write-Host "AWS Account     : $awsAccountId" -ForegroundColor Cyan
+    Write-Host "AWS Region      : $awsRegion" -ForegroundColor Cyan
+    Write-Host "CloudFront URL  : $CfUrl" -ForegroundColor Cyan
+    Write-Host "API Gateway     : $ApiUrl" -ForegroundColor Cyan
+    Write-Host "Frontend bucket : $FrontendBucket" -ForegroundColor Cyan
+    Write-Host "State bucket    : $StateBucket" -ForegroundColor Cyan
+
+}
+catch {
+    Write-Host "`nDEPLOYMENT FAILED!" -ForegroundColor Red
+    Write-Host $_.Exception.Message -ForegroundColor Red
+
+    throw
 }
 finally {
     Set-Location $ProjectRoot

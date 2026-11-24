@@ -1,0 +1,123 @@
+
+name: Destroy Digital Twin Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to destroy"
+        required: true
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+
+      confirm:
+        description: "Type the environment name to confirm destruction"
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  destroy:
+    name: Destroy ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
+
+    concurrency:
+      group: digital-twin-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    env:
+      DEPLOY_ENV: ${{ inputs.environment }}
+      DEFAULT_AWS_REGION: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
+      PROJECT_NAME: digital-twin
+
+    steps:
+      # -----------------------------------------------
+      # 1. Verify destruction confirmation
+      # -----------------------------------------------
+
+      - name: Verify confirmation
+        shell: bash
+        env:
+          CONFIRM_ENVIRONMENT: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CONFIRM_ENVIRONMENT" != "$DEPLOY_ENV" ]]; then
+            echo "Confirmation does not match environment!"
+            echo "Expected: $DEPLOY_ENV"
+            exit 1
+          fi
+
+          echo "Destruction confirmed for $DEPLOY_ENV"
+
+      # -----------------------------------------------
+      # 2. Checkout repository
+      # -----------------------------------------------
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------
+      # 3. Configure AWS credentials using OIDC
+      # -----------------------------------------------
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: github-actions-destroy
+          aws-region: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
+
+      # -----------------------------------------------
+      # 4. Set up Terraform
+      # -----------------------------------------------
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      # -----------------------------------------------
+      # 5. Execute destruction script
+      # -----------------------------------------------
+
+      - name: Destroy infrastructure
+        shell: bash
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          echo "Destroying Digital Twin"
+          echo "Environment: $DEPLOY_ENV"
+          echo "AWS Region: $DEFAULT_AWS_REGION"
+
+          chmod +x scripts/destroy.sh
+
+          ./scripts/destroy.sh "$DEPLOY_ENV"
+
+      # -----------------------------------------------
+      # 6. Destruction summary
+      # -----------------------------------------------
+
+      - name: Destruction summary
+        shell: bash
+        run: |
+          echo ""
+          echo "========================================"
+          echo "       DESTRUCTION COMPLETE"
+          echo "========================================"
+
+          echo "Project     : $PROJECT_NAME"
+          echo "Environment : $DEPLOY_ENV"
+          echo "AWS Region  : $DEFAULT_AWS_REGION"
