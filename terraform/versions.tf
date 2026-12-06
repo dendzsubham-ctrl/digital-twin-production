@@ -1,6 +1,9 @@
-
 terraform {
   required_version = ">= 1.0"
+
+  # Backend configuration is supplied by deploy.ps1 (Windows)
+  # and deploy.sh (Linux / GitHub Actions).
+  backend "s3" {}
 
   required_providers {
     aws = {
