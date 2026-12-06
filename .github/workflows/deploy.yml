@@ -4,213 +4,120 @@ on:
   push:
     branches:
       - main
-
   workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Environment to deploy'
-        required: true
-        default: 'dev'
-        type: choice
-        options:
-          - dev
-          - test
-          - prod
 
 permissions:
   id-token: write
   contents: read
 
+# Prevent concurrent Terraform operations against the same dev state.
+concurrency:
+  group: digital-twin-dev-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    name: Deploy to ${{ inputs.environment || 'dev' }}
+    name: Deploy to dev
     runs-on: ubuntu-latest
 
+    # Keep this environment name aligned with the AWS OIDC trust policy.
     environment:
-      name: ${{ inputs.environment || 'dev' }}
+      name: dev
 
     env:
-      DEPLOY_ENV: ${{ inputs.environment || 'dev' }}
+      DEPLOY_ENV: dev
       DEFAULT_AWS_REGION: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
       PROJECT_NAME: digital-twin
 
     steps:
-      # 1. Checkout repository
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 2. Diagnose GitHub OIDC claims
-      - name: Diagnose GitHub OIDC claims
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          RESPONSE=$(curl -fsS \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
-
-          OIDC_TOKEN=$(printf '%s' "$RESPONSE" | python -c \
-            'import json,sys; print(json.load(sys.stdin)["value"])')
-
-          OIDC_TOKEN="$OIDC_TOKEN" python - <<'PY'
-          import os
-          import json
-          import base64
-
-          token = os.environ["OIDC_TOKEN"]
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-
-          print("Issuer:", claims.get("iss"))
-          print("Audience:", claims.get("aud"))
-          print("Subject:", claims.get("sub"))
-          PY
-
-      # 3. Configure AWS credentials using GitHub OIDC
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           role-session-name: github-actions-deploy
-          aws-region: ${{ vars.DEFAULT_AWS_REGION || 'ap-southeast-2' }}
+          aws-region: ${{ env.DEFAULT_AWS_REGION }}
 
-      # 4. Set up Python
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      # 5. Install uv
-      - name: Install uv
-        shell: bash
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      # 6. Set up Terraform
-      - name: Setup Terraform
+      - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_wrapper: false
 
-      # 7. Set up Node.js
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '22'
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      # 8. Run PowerShell deployment script
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify Docker is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker version
+          docker info
+
       - name: Deploy infrastructure and frontend
-        shell: pwsh
+        id: deploy
+        shell: bash
         run: |
-          Write-Host "Deploying Digital Twin"
-          Write-Host "Environment: $env:DEPLOY_ENV"
-          Write-Host "AWS Region: $env:DEFAULT_AWS_REGION"
+          set -euo pipefail
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh "$DEPLOY_ENV" "$PROJECT_NAME"
 
-          ./scripts/deploy.ps1 `
-            -Environment $env:DEPLOY_ENV `
-            -ProjectName $env:PROJECT_NAME
-
-      # 9. Retrieve Terraform outputs
-      - name: Get deployment outputs
-        id: deploy_outputs
-        working-directory: ./terraform
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          terraform workspace select $env:DEPLOY_ENV
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not select Terraform workspace."
-          }
-
-          $CloudFrontUrl = terraform output -raw cloudfront_url
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not retrieve CloudFront URL."
-          }
-
-          $ApiUrl = terraform output -raw api_gateway_url
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not retrieve API Gateway URL."
-          }
-
-          $FrontendBucket = terraform output -raw s3_frontend_bucket
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not retrieve frontend bucket."
-          }
-
-          "cloudfront_url=$CloudFrontUrl" |
-            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-          "api_url=$ApiUrl" |
-            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-          "frontend_bucket=$FrontendBucket" |
-            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      # 10. Invalidate CloudFront cache
-      - name: Invalidate CloudFront
-        shell: pwsh
+      - name: Invalidate CloudFront cache
+        shell: bash
         env:
-          FRONTEND_BUCKET: ${{ steps.deploy_outputs.outputs.frontend_bucket }}
+          FRONTEND_BUCKET: ${{ steps.deploy.outputs.frontend_bucket }}
         run: |
-          $ErrorActionPreference = 'Stop'
+          set -euo pipefail
 
-          Write-Host "Finding CloudFront distribution..."
+          DISTRIBUTION_ID="$(aws cloudfront list-distributions --output json | python3 -c '
+          import json, os, sys
+          bucket = os.environ["FRONTEND_BUCKET"]
+          data = json.load(sys.stdin)
+          for distribution in data.get("DistributionList", {}).get("Items", []):
+              for origin in distribution.get("Origins", {}).get("Items", []):
+                  if bucket in origin.get("DomainName", ""):
+                      print(distribution["Id"])
+                      raise SystemExit(0)
+          ')"
 
-          $DistributionResponse = aws cloudfront list-distributions --output json |
-            ConvertFrom-Json
+          if [[ -z "$DISTRIBUTION_ID" ]]; then
+            echo "No CloudFront distribution found for bucket $FRONTEND_BUCKET" >&2
+            exit 1
+          fi
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not list CloudFront distributions."
-          }
+          echo "Invalidating CloudFront distribution: $DISTRIBUTION_ID"
+          aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION_ID" \
+            --paths "/*"
 
-          $Distribution = $DistributionResponse.DistributionList.Items |
-            Where-Object {
-              $originDomains = $_.Origins.Items |
-                ForEach-Object { $_.DomainName }
-
-              ($originDomains -join ',') -like "*$env:FRONTEND_BUCKET*"
-            } |
-            Select-Object -First 1
-
-          if ($Distribution) {
-            Write-Host "Distribution ID: $($Distribution.Id)"
-
-            aws cloudfront create-invalidation `
-              --distribution-id $Distribution.Id `
-              --paths "/*"
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "CloudFront invalidation failed."
-            }
-
-            Write-Host "CloudFront invalidation submitted."
-          }
-          else {
-            Write-Host "No matching CloudFront distribution found."
-          }
-
-      # 11. Deployment summary
-      - name: Deployment Summary
-        shell: pwsh
+      - name: Deployment summary
+        shell: bash
         env:
-          CLOUDFRONT_URL: ${{ steps.deploy_outputs.outputs.cloudfront_url }}
-          API_URL: ${{ steps.deploy_outputs.outputs.api_url }}
-          FRONTEND_BUCKET: ${{ steps.deploy_outputs.outputs.frontend_bucket }}
+          CLOUDFRONT_URL: ${{ steps.deploy.outputs.cloudfront_url }}
+          API_URL: ${{ steps.deploy.outputs.api_url }}
+          FRONTEND_BUCKET: ${{ steps.deploy.outputs.frontend_bucket }}
         run: |
-          Write-Host ""
-          Write-Host "========================================"
-          Write-Host "       DEPLOYMENT COMPLETE!"
-          Write-Host "========================================"
-
-          Write-Host "Environment     : $env:DEPLOY_ENV"
-          Write-Host "AWS Region      : $env:DEFAULT_AWS_REGION"
-          Write-Host "CloudFront URL  : $env:CLOUDFRONT_URL"
-          Write-Host "API Gateway     : $env:API_URL"
-          Write-Host "Frontend Bucket : $env:FRONTEND_BUCKET"
+          set -euo pipefail
+          echo "========================================"
+          echo "       DEPLOYMENT COMPLETE!"
+          echo "========================================"
+          echo "Environment     : $DEPLOY_ENV"
+          echo "AWS Region      : $DEFAULT_AWS_REGION"
+          echo "CloudFront URL  : $CLOUDFRONT_URL"
+          echo "API Gateway     : $API_URL"
+          echo "Frontend bucket : $FRONTEND_BUCKET"
