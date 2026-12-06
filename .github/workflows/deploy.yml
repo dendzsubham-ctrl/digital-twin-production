@@ -43,6 +43,34 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+	      - name: Diagnose GitHub OIDC claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl -fsS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          OIDC_TOKEN=$(printf '%s' "$RESPONSE" | python -c \
+            'import json,sys; print(json.load(sys.stdin)["value"])')
+
+          OIDC_TOKEN="$OIDC_TOKEN" python - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+
+          print("Issuer:", claims.get("iss"))
+          print("Audience:", claims.get("aud"))
+          print("Subject:", claims.get("sub"))
+          PY
+
       # --------------------------------------------------
       # 2. Configure AWS credentials using GitHub OIDC
       # --------------------------------------------------
